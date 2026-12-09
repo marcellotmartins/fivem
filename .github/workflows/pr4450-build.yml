@@ -1,0 +1,96 @@
+name: PR 4450 build check (FiveM client)
+
+on:
+  push:
+    branches: [ ci/pr-4450-build ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: FiveM
+    runs-on: windows-2022
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        shell: bash
+        run: |
+          ROOT_REPO="C:\b\five"
+          ROOT_DEP="C:\b\dep"
+          JOB_SLOTS=$(nproc --all)
+          echo "ROOT_REPO=$ROOT_REPO" >> "$GITHUB_ENV"
+          echo "ROOT_DEP=$ROOT_DEP" >> "$GITHUB_ENV"
+          echo "JOB_SLOTS=$JOB_SLOTS" >> "$GITHUB_ENV"
+
+          mkdir -p "$ROOT_REPO" && cd "$_" || exit 1
+          git init .
+          git config core.symlinks true
+          git remote add origin https://github.com/${{ github.repository }}.git
+          git pull origin ${{ github.ref_name }} --depth=1
+          git submodule update --jobs=$JOB_SLOTS --init --depth=1
+          git log --oneline -3
+
+      - name: Compile
+        shell: bash
+        run: |
+          mkdir -p "$ROOT_DEP"
+          cd "$ROOT_REPO"
+
+          pwsh ./fxd.ps1 get-chrome
+          ./prebuild.cmd
+          pwsh ./fxd.ps1 gen -game five
+
+          MSBUILD="C:\Program Files\Microsoft Visual Studio\2022\Enterprise\MSBuild\Current\Bin\MsBuild.exe"
+          if [[ ! -f "$MSBUILD" ]]; then
+            MSBUILD=$("C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -prerelease -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | head -n 1 | tr -d '\r')
+          fi
+          echo "MSBuild: $MSBUILD"
+
+          cd code/build/five
+          "$MSBUILD" CitizenMP.sln -t:build -restore -p:RestorePackagesConfig=true -p:preferredtoolarchitecture=x64 -p:configuration=release -maxcpucount:4 -v:q -fl1 "-flp1:logfile=errors.log;errorsonly" -fl2 "-flp2:logfile=warnings.log;warningsonly"
+          MSBUILD_ERROR=$?
+
+          if [[ $MSBUILD_ERROR -eq 0 ]]; then
+            echo "Successfully built five"
+          else
+            echo "::error::Failed to build five, MSBuild returned $MSBUILD_ERROR"
+            cat errors.log
+            exit $MSBUILD_ERROR
+          fi
+
+      - name: Warnings in the files changed by PR 4450
+        if: always()
+        shell: bash
+        run: |
+          cd "$ROOT_REPO/code/build/five" || exit 0
+          echo "Total warning lines: $(wc -l < warnings.log 2>/dev/null || echo 0)"
+          if grep -n -i -E "PatchWeaponLimits\.cpp|ConfigModelInfoIncrease\.cpp|LoadStreamingFile\.cpp|gta-streaming-five[\/]include[\/]Local\.h" warnings.log; then
+            echo "::warning::warnings found in files touched by PR 4450 (see above)"
+          else
+            echo "No warnings in the files touched by PR 4450."
+          fi
+
+      - name: Upload the built client (for in-game testing)
+        if: success()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr4450-fivem-client-release
+          path: |
+            C:\b\five\code\bin\five\release\
+            !C:\b\five\code\bin\five\release\dbg\
+            !C:\b\five\code\bin\five\release\**\*.pdb
+          retention-days: 30
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr4450-build-logs
+          path: |
+            C:\b\five\code\build\five\errors.log
+            C:\b\five\code\build\five\warnings.log
+          if-no-files-found: ignore
+          retention-days: 30
