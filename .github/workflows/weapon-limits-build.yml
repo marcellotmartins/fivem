@@ -89,8 +89,14 @@ jobs:
             exit 1
           fi
 
-          "$MSBUILD" CitizenMP.sln "${MSBUILD_EXTRA[@]}" -t:build -restore -p:RestorePackagesConfig=true -p:preferredtoolarchitecture=x64 -p:configuration=release -maxcpucount:4 -v:q -fl1 "-flp1:logfile=errors.log;errorsonly" -fl2 "-flp2:logfile=warnings.log;warningsonly"
-          MSBUILD_ERROR=$?
+          # vendor downloads (v8 and others) fail now and then, a second pass only rebuilds what failed
+          for attempt in 1 2 3; do
+            "$MSBUILD" CitizenMP.sln "${MSBUILD_EXTRA[@]}" -t:build -restore -p:RestorePackagesConfig=true -p:preferredtoolarchitecture=x64 -p:configuration=release -maxcpucount:4 -v:q -fl1 "-flp1:logfile=errors_$attempt.log;errorsonly" -fl2 "-flp2:logfile=warnings.log;warningsonly;append=true"
+            MSBUILD_ERROR=$?
+            cp "errors_$attempt.log" errors.log
+            [[ $MSBUILD_ERROR -eq 0 ]] && break
+            report warning "msbuild attempt $attempt exit $MSBUILD_ERROR" errors.log 20
+          done
 
           if [[ $MSBUILD_ERROR -eq 0 ]]; then
             echo "::notice title=msbuild::Successfully built five"
