@@ -35,28 +35,53 @@ jobs:
       - name: Compile
         shell: bash
         run: |
-          mkdir -p "$ROOT_DEP"
-          cd "$ROOT_REPO"
+          set +e +o pipefail
+          LOGDIR="C:/b/logs"
+          mkdir -p "$LOGDIR" "$ROOT_DEP"
 
-          pwsh ./fxd.ps1 get-chrome
-          ./prebuild.cmd
-          pwsh ./fxd.ps1 gen -game five
+          report() {
+            local level=$1 title=$2 file=$3 lines=$4
+            local msg
+            msg=$(tail -n "$lines" "$file" 2>/dev/null | tr -d '\r' | sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"} {print}')
+            echo "::$level title=$title::$msg"
+          }
+
+          step() {
+            local name=$1; shift
+            "$@" > "$LOGDIR/$name.log" 2>&1
+            local rc=$?
+            tail -n 40 "$LOGDIR/$name.log"
+            if [[ $rc -eq 0 ]]; then
+              echo "::notice title=$name::exit 0"
+            else
+              report warning "$name exit $rc" "$LOGDIR/$name.log" 30
+            fi
+            return $rc
+          }
+
+          cd "$ROOT_REPO"
+          step get-chrome pwsh ./fxd.ps1 get-chrome
+          step prebuild ./prebuild.cmd
+          step gen pwsh ./fxd.ps1 gen -game five
 
           MSBUILD="C:\Program Files\Microsoft Visual Studio\2022\Enterprise\MSBuild\Current\Bin\MsBuild.exe"
           if [[ ! -f "$MSBUILD" ]]; then
             MSBUILD=$("C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -prerelease -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | head -n 1 | tr -d '\r')
           fi
-          echo "MSBuild: $MSBUILD"
+          echo "::notice title=msbuild path::$MSBUILD"
 
-          cd code/build/five
+          if ! cd code/build/five; then
+            echo "::error title=no solution::code/build/five was not generated"
+            exit 1
+          fi
+
           "$MSBUILD" CitizenMP.sln -t:build -restore -p:RestorePackagesConfig=true -p:preferredtoolarchitecture=x64 -p:configuration=release -maxcpucount:4 -v:q -fl1 "-flp1:logfile=errors.log;errorsonly" -fl2 "-flp2:logfile=warnings.log;warningsonly"
           MSBUILD_ERROR=$?
 
           if [[ $MSBUILD_ERROR -eq 0 ]]; then
-            echo "Successfully built five"
+            echo "::notice title=msbuild::Successfully built five"
           else
-            echo "::error::Failed to build five, MSBuild returned $MSBUILD_ERROR"
-            cat errors.log
+            report error "msbuild exit $MSBUILD_ERROR" errors.log 40
             exit $MSBUILD_ERROR
           fi
 
@@ -64,12 +89,17 @@ jobs:
         if: always()
         shell: bash
         run: |
-          cd "$ROOT_REPO/code/build/five" || exit 0
-          echo "Total warning lines: $(wc -l < warnings.log 2>/dev/null || echo 0)"
-          if grep -n -i -E "PatchWeaponLimits\.cpp|ConfigModelInfoIncrease\.cpp|LoadStreamingFile\.cpp|gta-streaming-five[\/]include[\/]Local\.h" warnings.log; then
-            echo "::warning::warnings found in files touched by PR 4450 (see above)"
+          set +e +o pipefail
+          cd "$ROOT_REPO/code/build/five" 2>/dev/null || { echo "::notice title=warnings::no build directory"; exit 0; }
+          [[ -f warnings.log ]] || { echo "::notice title=warnings::no warnings.log"; exit 0; }
+          TOTAL=$(wc -l < warnings.log)
+          grep -i -E "PatchWeaponLimits\.cpp|ConfigModelInfoIncrease\.cpp|LoadStreamingFile\.cpp|gta-streaming-five[\/]include[\/]Local\.h" warnings.log > pr_warnings.log
+          OURS=$(wc -l < pr_warnings.log)
+          if [[ $OURS -eq 0 ]]; then
+            echo "::notice title=warnings::$TOTAL warning lines in the whole build, 0 in the files touched by PR 4450"
           else
-            echo "No warnings in the files touched by PR 4450."
+            msg=$(head -n 30 pr_warnings.log | tr -d '\r' | sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"} {print}')
+            echo "::warning title=warnings in PR 4450 files ($OURS of $TOTAL)::$msg"
           fi
 
       - name: Upload the built client (for in-game testing)
