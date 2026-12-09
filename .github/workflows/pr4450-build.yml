@@ -60,6 +60,7 @@ jobs:
           }
 
           cd "$ROOT_REPO"
+          step setuptools python -m pip install --upgrade setuptools
           step get-chrome pwsh ./fxd.ps1 get-chrome
           step prebuild ./prebuild.cmd
           step gen pwsh ./fxd.ps1 gen -game five
@@ -70,12 +71,25 @@ jobs:
           fi
           echo "::notice title=msbuild path::$MSBUILD"
 
+          SDK_DIR="C:/Program Files (x86)/Windows Kits/10/Include"
+          echo "::notice title=installed Windows SDKs::$(ls "$SDK_DIR" | grep -E '^10\.' | sort -V | tr '\n' ' ')"
+          MSBUILD_EXTRA=()
+          if [[ ! -d "$SDK_DIR/10.0.22000.0" ]]; then
+            if [[ -d "$SDK_DIR/10.0.22621.0" ]]; then
+              SDK=10.0.22621.0
+            else
+              SDK=$(ls "$SDK_DIR" | grep -E '^10\.' | sort -V | tail -n 1)
+            fi
+            MSBUILD_EXTRA+=("-p:WindowsTargetPlatformVersion=$SDK")
+            echo "::notice title=Windows SDK override::10.0.22000.0 is not on this runner, building with $SDK"
+          fi
+
           if ! cd code/build/five; then
             echo "::error title=no solution::code/build/five was not generated"
             exit 1
           fi
 
-          "$MSBUILD" CitizenMP.sln -t:build -restore -p:RestorePackagesConfig=true -p:preferredtoolarchitecture=x64 -p:configuration=release -maxcpucount:4 -v:q -fl1 "-flp1:logfile=errors.log;errorsonly" -fl2 "-flp2:logfile=warnings.log;warningsonly"
+          "$MSBUILD" CitizenMP.sln "${MSBUILD_EXTRA[@]}" -t:build -restore -p:RestorePackagesConfig=true -p:preferredtoolarchitecture=x64 -p:configuration=release -maxcpucount:4 -v:q -fl1 "-flp1:logfile=errors.log;errorsonly" -fl2 "-flp2:logfile=warnings.log;warningsonly"
           MSBUILD_ERROR=$?
 
           if [[ $MSBUILD_ERROR -eq 0 ]]; then
