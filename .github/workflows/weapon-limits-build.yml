@@ -1,0 +1,140 @@
+name: Weapon limits build check (FiveM client)
+
+on:
+  push:
+    branches: [ ci/weapon-limits-build ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: FiveM
+    runs-on: windows-2022
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        shell: bash
+        run: |
+          ROOT_REPO="C:\b\five"
+          ROOT_DEP="C:\b\dep"
+          JOB_SLOTS=$(nproc --all)
+          echo "ROOT_REPO=$ROOT_REPO" >> "$GITHUB_ENV"
+          echo "ROOT_DEP=$ROOT_DEP" >> "$GITHUB_ENV"
+          echo "JOB_SLOTS=$JOB_SLOTS" >> "$GITHUB_ENV"
+
+          mkdir -p "$ROOT_REPO" && cd "$_" || exit 1
+          git init .
+          git config core.symlinks true
+          git remote add origin https://github.com/${{ github.repository }}.git
+          git pull origin ${{ github.ref_name }} --depth=1
+          git submodule update --jobs=$JOB_SLOTS --init --depth=1
+          git log --oneline -3
+
+      - name: Compile
+        shell: bash
+        run: |
+          set +e +o pipefail
+          LOGDIR="C:/b/logs"
+          mkdir -p "$LOGDIR" "$ROOT_DEP"
+
+          report() {
+            local level=$1 title=$2 file=$3 lines=$4
+            local msg
+            msg=$(tail -n "$lines" "$file" 2>/dev/null | tr -d '\r' | sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"} {print}')
+            echo "::$level title=$title::$msg"
+          }
+
+          step() {
+            local name=$1; shift
+            "$@" > "$LOGDIR/$name.log" 2>&1
+            local rc=$?
+            tail -n 40 "$LOGDIR/$name.log"
+            if [[ $rc -eq 0 ]]; then
+              echo "::notice title=$name::exit 0"
+            else
+              report warning "$name exit $rc" "$LOGDIR/$name.log" 30
+            fi
+            return $rc
+          }
+
+          cd "$ROOT_REPO"
+          step setuptools python -m pip install --upgrade setuptools
+          step get-chrome pwsh ./fxd.ps1 get-chrome
+          step prebuild ./prebuild.cmd
+          step gen pwsh ./fxd.ps1 gen -game five
+
+          MSBUILD="C:\Program Files\Microsoft Visual Studio\2022\Enterprise\MSBuild\Current\Bin\MsBuild.exe"
+          if [[ ! -f "$MSBUILD" ]]; then
+            MSBUILD=$("C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -prerelease -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | head -n 1 | tr -d '\r')
+          fi
+          echo "::notice title=msbuild path::$MSBUILD"
+
+          SDK_DIR="C:/Program Files (x86)/Windows Kits/10/Include"
+          echo "::notice title=installed Windows SDKs::$(ls "$SDK_DIR" | grep -E '^10\.' | sort -V | tr '\n' ' ')"
+          MSBUILD_EXTRA=()
+          if [[ ! -d "$SDK_DIR/10.0.22000.0" ]]; then
+            if [[ -d "$SDK_DIR/10.0.22621.0" ]]; then
+              SDK=10.0.22621.0
+            else
+              SDK=$(ls "$SDK_DIR" | grep -E '^10\.' | sort -V | tail -n 1)
+            fi
+            MSBUILD_EXTRA+=("-p:WindowsTargetPlatformVersion=$SDK")
+            echo "::notice title=Windows SDK override::10.0.22000.0 is not on this runner, building with $SDK"
+          fi
+
+          if ! cd code/build/five; then
+            echo "::error title=no solution::code/build/five was not generated"
+            exit 1
+          fi
+
+          "$MSBUILD" CitizenMP.sln "${MSBUILD_EXTRA[@]}" -t:build -restore -p:RestorePackagesConfig=true -p:preferredtoolarchitecture=x64 -p:configuration=release -maxcpucount:4 -v:q -fl1 "-flp1:logfile=errors.log;errorsonly" -fl2 "-flp2:logfile=warnings.log;warningsonly"
+          MSBUILD_ERROR=$?
+
+          if [[ $MSBUILD_ERROR -eq 0 ]]; then
+            echo "::notice title=msbuild::Successfully built five"
+          else
+            report error "msbuild exit $MSBUILD_ERROR" errors.log 40
+            exit $MSBUILD_ERROR
+          fi
+
+      - name: Warnings in the changed files
+        if: always()
+        shell: bash
+        run: |
+          set +e +o pipefail
+          cd "$ROOT_REPO/code/build/five" 2>/dev/null || { echo "::notice title=warnings::no build directory"; exit 0; }
+          [[ -f warnings.log ]] || { echo "::notice title=warnings::no warnings.log"; exit 0; }
+          TOTAL=$(wc -l < warnings.log)
+          grep -i -E "PatchWeaponLimits\.cpp|PatchGameConfigBuilds\.cpp|LoadStreamingFile\.cpp|gta-streaming-five[\/]include[\/]Local\.h" warnings.log > pr_warnings.log
+          OURS=$(wc -l < pr_warnings.log)
+          if [[ $OURS -eq 0 ]]; then
+            echo "::notice title=warnings::$TOTAL warning lines in the whole build, 0 in the changed files"
+          else
+            msg=$(head -n 30 pr_warnings.log | tr -d '\r' | sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"} {print}')
+            echo "::warning title=warnings in the changed files ($OURS of $TOTAL)::$msg"
+          fi
+
+      - name: Upload the built client (for in-game testing)
+        if: success()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: weapon-limits-fivem-client-release
+          path: |
+            C:\b\five\code\bin\five\release\
+            !C:\b\five\code\bin\five\release\dbg\
+            !C:\b\five\code\bin\five\release\**\*.pdb
+          retention-days: 30
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: weapon-limits-build-logs
+          path: |
+            C:\b\five\code\build\five\errors.log
+            C:\b\five\code\build\five\warnings.log
+          if-no-files-found: ignore
+          retention-days: 30
